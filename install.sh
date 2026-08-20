@@ -80,6 +80,15 @@ apt_recover() {
   info "Repairing any interrupted dpkg/apt state (harmless no-op on a clean system)"
   $SUDO dpkg --configure -a   || warn "dpkg --configure -a could not fully repair (continuing; a real error will surface below)"
   $SUDO apt-get -f install -y || warn "apt-get -f install could not fix broken deps (continuing)"
+  # Escalation: a package left flagged reinstall-required (dpkg ReInst=R) is NOT fixable by
+  # the two commands above - it has to be re-fetched and re-unpacked. This is the state a
+  # power cut during our own Docker install can leave behind.
+  local reinst=""
+  reinst="$(dpkg-query -Wf '${Package} ${Status}\n' 2>/dev/null | awk '$3=="reinstreq"{print $1}' | tr '\n' ' ' | sed 's/ $//')" || true
+  if [ -n "$reinst" ]; then
+    info "dpkg reports reinstall-required: ${reinst} - reinstalling"
+    $SUDO apt-get install --reinstall -y $reinst || warn "--reinstall of [${reinst}] did not succeed (continuing)"
+  fi
 }
 
 ensure_docker() {
