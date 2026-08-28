@@ -562,8 +562,27 @@ summary() {
   printf "  a normal macvlan/qnet limitation, not a failure.\n\n"
 }
 
+# Informational only. NOT a contract point and NOT a consent gate: this installer places
+# files, it does not conclude an agreement, and nothing here may be worded as "by installing
+# you accept the Terms". Acceptance happens at checkout, where the customer ticks it.
+#
+# It is printed anyway because the intended-use limit is a real operating constraint and the
+# person at the terminal is the person who decides where this runs. Deliberately no prompt:
+# the installer is routinely piped from curl, where an interactive read would either hang or
+# silently consume the script itself from stdin.
+intended_use_notice() {
+  printf "\n%b\n" "${C_B}Intended use${C_0}"
+  echo "  Securius is designed to run on your local network, behind your router - not"
+  echo "  exposed directly to the public internet."
+  echo "  Exposing the device or its management interface to the internet is outside"
+  echo "  its intended use."
+  echo "  Full terms: https://securius.net/terms"
+  echo
+}
+
 main() {
   printf "%b\n\n" "${C_B}Securius Suite installer${C_0}"
+  intended_use_notice
   detect_host_type
   ensure_docker
   detect_lan
