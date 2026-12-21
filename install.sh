@@ -16,6 +16,8 @@ MACVLAN_OK="false"
 DATA_VOL="hub_data"
 HOST_SOCKET="/var/run/docker.sock"
 CHANNEL_VOL="securius-update-channel"
+# Marks the volumes as ours: the uninstall in Hub deletes them by it.
+DATA_LABEL="securius.data=hub"
 UPDATER_NAME="securius-hub-updater"
 UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater:latest"
 # QNAP's inherited container DNS resolves intermittently (EAI_AGAIN). Containers that reach
@@ -286,16 +288,20 @@ create_suite_network() {
   fi
 }
 
-# Shared volume Hub and the updater sidecar exchange update request/status files through.
-ensure_channel_volume() {
-  info "Ensuring update channel volume '$CHANNEL_VOL'"
-  if $DOCKER volume inspect "$CHANNEL_VOL" >/dev/null 2>&1; then
-    ok "'$CHANNEL_VOL' already exists"
-  else
-    $DOCKER volume create "$CHANNEL_VOL" >/dev/null \
-      || die "Failed to create volume '$CHANNEL_VOL'."
-    ok "Created volume '$CHANNEL_VOL'"
-  fi
+# Hub's data, and the volume Hub and the updater sidecar exchange update request/status files
+# through. Created before the containers, so that they carry our label.
+ensure_volumes() {
+  local vol
+  for vol in "$DATA_VOL" "$CHANNEL_VOL"; do
+    info "Ensuring volume '$vol'"
+    if $DOCKER volume inspect "$vol" >/dev/null 2>&1; then
+      ok "'$vol' already exists"
+    else
+      $DOCKER volume create --label "$DATA_LABEL" "$vol" >/dev/null \
+        || die "Failed to create volume '$vol'."
+      ok "Created volume '$vol'"
+    fi
+  done
 }
 
 # Locate Container Station's qnetwork-tool; its path depends on the CACHEDEV volume it is
@@ -434,7 +440,7 @@ start_hub() {
       --dns "$DNS_PRIMARY" \
       --dns "$DNS_FALLBACK" \
       --network "$SUITE_NET" \
-      -p 48080-48090:48080-48090 \
+      -p 48080-48089:48080-48089 \
       -e PORT="$HUB_PORT" \
       -e DOCKER_SOCKET="$HOST_SOCKET" \
       -e DATA_DIR=/data \
@@ -589,7 +595,7 @@ main() {
   resolve_hub_ip
   create_suite_network
   create_lan_network
-  ensure_channel_volume
+  ensure_volumes
   start_hub
   configure_mdns_ownership
   start_updater
