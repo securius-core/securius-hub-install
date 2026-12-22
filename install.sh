@@ -5,7 +5,8 @@ set -euo pipefail
 LAN_NET="securius-lan"
 SUITE_NET="securius-suite"
 HUB_NAME="securius-hub"
-HUB_IMAGE="ghcr.io/securius-core/securius-hub:latest"
+# The exact images of this release, written here by the release script.
+HUB_IMAGE="ghcr.io/securius-core/securius-hub@sha256:3bc5557bd52d26cc45c5d1140353e67a161e330bae508b2b7742f26af8d7ebc0"
 HUB_PORT="48080"
 # mDNS name Hub is reached by. Under macvlan the container must own it: Docker disables
 # host-port publishing, so the container IP is the only reachable path.
@@ -19,7 +20,9 @@ CHANNEL_VOL="securius-update-channel"
 # Marks the volumes as ours: the uninstall in Hub deletes them by it.
 DATA_LABEL="securius.data=hub"
 UPDATER_NAME="securius-hub-updater"
-UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater:latest"
+UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater@sha256:877818b6767c963a2f23681b27dd4019bc68693420c9fa5231babda692ebd101"
+# Docker keeps a container's log for ever unless told otherwise.
+LOG_LIMIT="--log-driver json-file --log-opt max-size=10m --log-opt max-file=3"
 # QNAP's inherited container DNS resolves intermittently (EAI_AGAIN). Containers that reach
 # the internet by name use explicit resolvers. Pi-hole keeps its own DNS config.
 DNS_PRIMARY="1.1.1.1"
@@ -437,6 +440,7 @@ start_hub() {
     $DOCKER run -d \
       --name "$HUB_NAME" \
       --restart unless-stopped \
+      $LOG_LIMIT \
       --dns "$DNS_PRIMARY" \
       --dns "$DNS_FALLBACK" \
       --network "$SUITE_NET" \
@@ -542,6 +546,7 @@ start_updater() {
     $DOCKER run -d \
       --name "$UPDATER_NAME" \
       --restart unless-stopped \
+      $LOG_LIMIT \
       --dns "$DNS_PRIMARY" \
       --dns "$DNS_FALLBACK" \
       -v "$HOST_SOCKET:$HOST_SOCKET" \
