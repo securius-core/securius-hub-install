@@ -46,6 +46,9 @@ DOCKER="docker"
 SUDO=""
 [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
 
+# Hub's "Forgot password?" page shows the ssh command for this device, with the user who installs it.
+SSH_USER="${SECURIUS_SSH_USER:-${SUDO_USER:-$(id -un 2>/dev/null)}}"
+
 HOST_TYPE="linux"
 detect_host_type() {
   info "Detecting host type"
@@ -448,6 +451,7 @@ start_hub() {
       -e PORT="$HUB_PORT" \
       -e DOCKER_SOCKET="$HOST_SOCKET" \
       -e DATA_DIR=/data \
+      -e SECURIUS_SSH_USER="$SSH_USER" \
       -v "$HOST_SOCKET:$HOST_SOCKET" \
       -v "$DATA_VOL:/data" \
       -v "$CHANNEL_VOL:/channel" \
