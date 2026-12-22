@@ -428,6 +428,15 @@ container_exists() { $DOCKER ps -a --format '{{.Names}}' | grep -qx "$HUB_NAME";
 container_running() { [ "$($DOCKER inspect -f '{{.State.Running}}' "$HUB_NAME" 2>/dev/null)" = "true" ]; }
 on_network() { $DOCKER inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$HUB_NAME" 2>/dev/null | grep -qw "$1"; }
 
+# Whether that user may use Docker only through sudo, once signed in again over ssh.
+ssh_needs_sudo() {
+  command -v sudo >/dev/null 2>&1 || return 1
+  [ "$(id -u "$SSH_USER" 2>/dev/null)" != "0" ] || return 1
+  if id -nG "$SSH_USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then return 1; fi
+  if [ "$(id -un)" = "$SSH_USER" ]; then [ "$DOCKER" != "docker" ]; return; fi
+  ! sudo -n -u "$SSH_USER" docker info >/dev/null 2>&1
+}
+
 start_hub() {
   info "Pulling Hub image (public, no login required)"
   $DOCKER pull "$HUB_IMAGE" >/dev/null || die "Failed to pull $HUB_IMAGE"
@@ -437,6 +446,8 @@ start_hub() {
     warn "Container '$HUB_NAME' already exists - not recreating."
     container_running || { $DOCKER start "$HUB_NAME" >/dev/null && ok "Started existing '$HUB_NAME'"; }
   else
+    local ssh_sudo=""
+    if ssh_needs_sudo; then ssh_sudo=1; fi
     info "Starting Hub on '$SUITE_NET'"
     # The /channel mount is how Hub hands self-update requests to the sidecar. The updater
     # recreates Hub from its live config, so this mount carries through a self-update.
@@ -452,6 +463,7 @@ start_hub() {
       -e DOCKER_SOCKET="$HOST_SOCKET" \
       -e DATA_DIR=/data \
       -e SECURIUS_SSH_USER="$SSH_USER" \
+      -e SECURIUS_SSH_SUDO="$ssh_sudo" \
       -v "$HOST_SOCKET:$HOST_SOCKET" \
       -v "$DATA_VOL:/data" \
       -v "$CHANNEL_VOL:/channel" \
