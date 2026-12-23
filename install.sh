@@ -508,7 +508,7 @@ restart_host_avahi() {
   fi
 }
 
-# Ensure exactly one publisher owns securius-hub.local, decided by whether Hub got its LAN IP.
+# Ensure exactly one publisher owns securius.local, decided by whether Hub got its LAN IP.
 # macvlan up: the container must own it, so yield the name from the host if the host holds it.
 # macvlan down: the host keeps it and the container stays silent.
 # Only renames a host we named securius-hub - never a NAS or a user's own machine.
