@@ -243,7 +243,13 @@ select_ping() {
   elif ping -c1 -w1 127.0.0.1 >/dev/null 2>&1; then PING_OPTS="-c1 -w1"
   else PING_OPTS="-c1"; warn "ping has no usable timeout flag; address probes may be slow."; fi
 }
-is_alive() { ping $PING_OPTS "$1" >/dev/null 2>&1; }
+# Many devices do not answer a ping, but every one answers the question "who has this address" that
+# comes before it: then the system knows its MAC (flag 0x0 = nobody answered). A device that is
+# turned off stays invisible.
+is_alive() {
+  ping $PING_OPTS "$1" >/dev/null 2>&1 && return 0
+  awk -v ip="$1" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" { found = 1 } END { exit !found }' /proc/net/arp 2>/dev/null
+}
 
 HUB_IP=""
 pick_hub_ip() {
@@ -462,6 +468,7 @@ start_hub() {
       -e PORT="$HUB_PORT" \
       -e DOCKER_SOCKET="$HOST_SOCKET" \
       -e DATA_DIR=/data \
+      -e HUB_ALLOWED_HOSTS="${HUB_ALLOWED_HOSTS:-}" \
       -e SECURIUS_SSH_USER="$SSH_USER" \
       -e SECURIUS_SSH_SUDO="$ssh_sudo" \
       -v "$HOST_SOCKET:$HOST_SOCKET" \
