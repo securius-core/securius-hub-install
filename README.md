@@ -8,10 +8,12 @@ curl -fsSL https://raw.githubusercontent.com/securius-core/securius-hub-install/
 
 ## Network details
 
+The device needs a network cable to your router.
+
 Before installing, check these against your network for conflicts.
 
 **LAN IPs:** claimed automatically from the final-octet range **`.50`-`.99`** of
-your /24 LAN. Keep your router's DHCP pool clear of that range to avoid conflicts.
+your home network. Keep your router's DHCP pool clear of that range to avoid conflicts.
 
 **Ports:**
 

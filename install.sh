@@ -162,6 +162,33 @@ detect_compose() {
   fi
 }
 
+SYS_NET="/sys/class/net"
+is_wifi() { [ -e "$SYS_NET/$1/wireless" ] || [ -e "$SYS_NET/$1/phy80211" ]; }
+is_cable() { ! is_wifi "$1" && { [ -e "$SYS_NET/$1/device" ] || [ -e "$SYS_NET/$1/bridge" ] || [ -e "$SYS_NET/$1/bonding" ]; }; }
+route_dev() { awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$1"; }
+
+# The default route. If that is Wi-Fi and a cable is connected too: the one over the cable, because
+# a Wi-Fi card does not carry a second address for Hub.
+default_route() {
+  local routes first line
+  routes="$(ip route 2>/dev/null | grep '^default ' || true)"
+  first="$(head -n1 <<<"$routes")"
+  if is_wifi "$(route_dev "$first")"; then
+    while read -r line; do
+      if is_cable "$(route_dev "$line")"; then echo "$line"; return; fi
+    done <<<"$routes"
+  fi
+  echo "$first"
+}
+
+require_cable() {
+  local dev
+  dev="$(route_dev "$(default_route)")"
+  if [ -n "$dev" ] && is_wifi "$dev"; then
+    die "This device is connected only over Wi-Fi. Hub needs a network cable. Connect the device to your router with a cable, then run this command again."
+  fi
+}
+
 GATEWAY=""; IFACE=""; HOST_IP=""; PREFIX=""; SUBNET_CIDR=""; BASE3=""
 qnet_param() {
   local net
@@ -185,7 +212,7 @@ detect_lan() {
   command -v ip >/dev/null 2>&1 || lan_die "'ip' command not found; cannot detect networking."
 
   local route gw iface
-  route="$(ip route 2>/dev/null | grep '^default ' | head -n1 || true)"
+  route="$(default_route)"
   [ -n "$route" ] || lan_die "Could not find a default route in 'ip route' output."
   gw="$(awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' <<<"$route")"
   iface="$(awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' <<<"$route")"
@@ -221,7 +248,8 @@ detect_lan() {
   ok "Gateway   : $GATEWAY"
   ok "Subnet    : $SUBNET_CIDR"
 
-  if [ "$PREFIX" != "24" ]; then
+  # Larger than /24 (mesh systems use /22): the window next to this device is always inside it.
+  if [ "$PREFIX" -gt 24 ]; then
     warn "Subnet prefix is /$PREFIX, not /24. The .$OCTET_LOW-.$OCTET_HIGH claim window is"
     warn "evaluated within ${BASE3}.0/24; on an unusual prefix double-check the result."
   fi
@@ -251,15 +279,30 @@ is_alive() {
   awk -v ip="$1" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" { found = 1 } END { exit !found }' /proc/net/arp 2>/dev/null
 }
 
+# Addresses in $LAN_NET that are reserved or belong to a container, also to a stopped one. This
+# device cannot reach the containers on such a network, so to a ping their addresses look free.
+network_addresses() {
+  net_exists "$LAN_NET" || return 0
+  $DOCKER network inspect "$LAN_NET" --format \
+    '{{range .IPAM.Config}}{{range .AuxAddress}}{{.}} {{end}}{{end}}{{range .Containers}}{{.IPv4Address}} {{end}}' 2>/dev/null \
+    | tr ' ' '\n' | sed 's#/.*##' || true
+  local ids
+  ids="$($DOCKER ps -aq)"
+  [ -z "$ids" ] || $DOCKER inspect $ids --format \
+    '{{with index .NetworkSettings.Networks "'"$LAN_NET"'"}}{{with .IPAMConfig}}{{.IPv4Address}}{{end}}{{end}}' 2>/dev/null || true
+}
+
 HUB_IP=""
 pick_hub_ip() {
   info "Selecting a free LAN IP for Hub (.$OCTET_HIGH -> .$OCTET_LOW)"
   select_ping
-  local octet candidate
+  local octet candidate used
+  used="$(network_addresses)"
   for (( octet=OCTET_HIGH; octet>=OCTET_LOW; octet-- )); do
     candidate="${BASE3}.${octet}"
     [ "$candidate" = "$GATEWAY" ] && continue
     [ "$candidate" = "$HOST_IP" ] && continue
+    grep -qxF "$candidate" <<<"$used" && continue
     if is_alive "$candidate"; then continue; fi
     HUB_IP="$candidate"
     break
@@ -269,22 +312,64 @@ pick_hub_ip() {
   ok "Chose $HUB_IP for Hub"
 }
 
-# On a re-run, read the existing Hub's actual LAN IP instead of selecting a new one -
-# selection would pick a different free address and the summary would report the wrong IP.
+# The home network the existing Hub is on, and its address there: the one it has, or while it is
+# stopped the one it was given (Docker then prints nothing or "invalid IP" for the first).
+HUB_NET=""
+read_hub_lan() {
+  local net live fixed ip
+  HUB_NET=""
+  while IFS='|' read -r net live fixed; do
+    [ -n "$net" ] && [ "$net" != "$SUITE_NET" ] || continue
+    [ "$(net_driver "$net" || true)" != "bridge" ] || continue
+    HUB_NET="$net"
+    for ip in "$live" "$fixed"; do
+      if [[ "$ip" =~ ^[0-9]+\.[0-9.]+$ ]]; then HUB_IP="$ip"; return 0; fi
+    done
+  done < <($DOCKER inspect "$HUB_NAME" --format \
+    '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}}|{{$cfg.IPAddress}}|{{with $cfg.IPAMConfig}}{{.IPv4Address}}{{end}}{{"\n"}}{{end}}' 2>/dev/null)
+}
+
+# On a re-run, keep the existing Hub's address instead of selecting a new one.
 resolve_hub_ip() {
   if container_exists; then
-    local existing
-    existing="$($DOCKER inspect "$HUB_NAME" --format \
-      '{{range $net, $cfg := .NetworkSettings.Networks}}{{if ne $net "'"$SUITE_NET"'"}}{{$cfg.IPAddress}} {{end}}{{end}}' 2>/dev/null \
-      | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -n1)"
-    if [ -n "$existing" ]; then
-      HUB_IP="$existing"
+    read_hub_lan
+    if [ -n "$HUB_NET" ] && net_exists "$HUB_NET"; then LAN_NET="$HUB_NET"; fi
+    if [ -n "$HUB_IP" ]; then
       ok "Hub already installed - using its current LAN IP $HUB_IP (skipping IP selection)"
+      use_existing_network # only when the one Hub was on is gone
       return
     fi
     warn "Hub exists but has no LAN IP yet - selecting one."
   fi
+  use_existing_network
   pick_hub_ip
+}
+
+# Docker allows no second network with the addresses of the home network. When the user has a
+# macvlan one already, for a Pi-hole of their own, Hub joins it. It stays theirs: the uninstall
+# removes only a network with our name.
+use_existing_network() {
+  if [ "$HOST_TYPE" = "qnap" ] || net_exists "$LAN_NET"; then return 0; fi
+  local net
+  for net in $($DOCKER network ls --filter driver=macvlan --format '{{.Name}}'); do
+    if shareable "$net"; then
+      LAN_NET="$net"
+      ok "Using your existing network '$net'."
+      return 0
+    fi
+  done
+}
+
+# Same cable, same addresses, same router, and its containers can reach each other.
+shareable() {
+  local about
+  about="$($DOCKER network inspect "$1" --format \
+    '{{.Scope}}|{{.Internal}}|{{index .Options "parent"}}|{{index .Options "macvlan_mode"}}|{{range .IPAM.Config}} {{.Subnet}},{{.Gateway}} {{end}}' 2>/dev/null)" || return 1
+  case "$about" in
+    "local|false|$IFACE||"*" $SUBNET_CIDR,$GATEWAY "*) return 0 ;;
+    "local|false|$IFACE|bridge|"*" $SUBNET_CIDR,$GATEWAY "*) return 0 ;;
+  esac
+  return 1
 }
 
 net_exists() { $DOCKER network inspect "$1" >/dev/null 2>&1; }
@@ -364,6 +449,11 @@ qnet_attachable() {
 create_lan_network() {
   info "Ensuring LAN network '$LAN_NET'"
 
+  if [ "$LAN_NET" = "$HUB_NET" ] && net_exists "$LAN_NET"; then # the existing Hub is on it
+    ok "'$LAN_NET' already exists"
+    return
+  fi
+
   if [ "$HOST_TYPE" = "qnap" ]; then
     # Reuse an existing qnet only if it accepts a static-IP attach. A non-attachable qnet
     # under another name is the user's - leave it alone.
@@ -419,12 +509,19 @@ create_lan_network() {
     ok "'$LAN_NET' already exists"
     return
   fi
-  $DOCKER network create -d macvlan \
-    --subnet="$SUBNET_CIDR" --gateway="$GATEWAY" \
-    -o parent="$IFACE" \
-    "$LAN_NET" >/dev/null \
-    || lan_die "Failed to create macvlan network '$LAN_NET' on parent '$IFACE'.
+  local err
+  if ! err="$($DOCKER network create -d macvlan \
+      --subnet="$SUBNET_CIDR" --gateway="$GATEWAY" \
+      -o parent="$IFACE" \
+      "$LAN_NET" 2>&1 >/dev/null)"; then
+    case "$err" in
+      *"overlaps with other one"*|*"already using parent interface"*)
+        die "Another Docker network already uses your home network, and Hub cannot share it. Hub was not installed." ;;
+    esac
+    printf "%s\n" "$err" >&2
+    lan_die "Failed to create macvlan network '$LAN_NET' on parent '$IFACE'.
      The NIC may not allow macvlan (promiscuous mode), or '$IFACE' is wrong."
+  fi
   ok "Created macvlan '$LAN_NET' (parent $IFACE)"
 }
 
@@ -433,6 +530,15 @@ net_driver() { $DOCKER network inspect "$1" --format '{{.Driver}}' 2>/dev/null; 
 container_exists() { $DOCKER ps -a --format '{{.Names}}' | grep -qx "$HUB_NAME"; }
 container_running() { [ "$($DOCKER inspect -f '{{.State.Running}}' "$HUB_NAME" 2>/dev/null)" = "true" ]; }
 on_network() { $DOCKER inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$HUB_NAME" 2>/dev/null | grep -qw "$1"; }
+
+# Of two networks Docker sends the traffic out over the one whose name comes first. Ours are named
+# for that; a network of the user's may need the priority (Docker 28 and newer).
+connect_lan() {
+  local first=""
+  if [[ "$(printf '%s\n' "$LAN_NET" "$SUITE_NET" | LC_ALL=C sort | head -n1)" = "$SUITE_NET" ]] \
+     && $DOCKER network connect --help 2>/dev/null | grep -q -- --gw-priority; then first="--gw-priority 1"; fi
+  $DOCKER network connect $first --ip "$HUB_IP" "$LAN_NET" "$HUB_NAME"
+}
 
 # Whether that user may use Docker only through sudo, once signed in again over ssh.
 ssh_needs_sudo() {
@@ -443,6 +549,55 @@ ssh_needs_sudo() {
   ! sudo -n -u "$SSH_USER" docker info >/dev/null 2>&1
 }
 
+# A network that was removed while Hub was stopped, and made again above, has the same name but is
+# another one: Hub does not start until it is connected again.
+reconnect_networks() {
+  local net id
+  while IFS='|' read -r net id; do
+    [ -n "$net" ] && [ "$($DOCKER network inspect "$net" --format '{{.Id}}' 2>/dev/null)" != "$id" ] || continue
+    $DOCKER network disconnect -f "$net" "$HUB_NAME" >/dev/null 2>&1 || true
+    [ "$net" != "$SUITE_NET" ] || $DOCKER network connect "$SUITE_NET" "$HUB_NAME" >/dev/null 2>&1 || true
+  done < <($DOCKER inspect "$HUB_NAME" --format \
+    '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}}|{{$cfg.NetworkID}}{{"\n"}}{{end}}' 2>/dev/null)
+}
+
+# Hub answers, or at least runs without Docker starting it again and again.
+hub_stays_up() {
+  local i state first=""
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    state="$($DOCKER inspect -f '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$HUB_NAME" 2>/dev/null)" || return 1
+    [ -n "$first" ] || first="$state"
+    case "$state" in "false false "*) return 1 ;; esac
+    if $DOCKER exec "$HUB_NAME" node -e "fetch('http://127.0.0.1:$HUB_PORT/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  [ "$state" = "$first" ] && [ "${state% *}" = "true false" ]
+}
+
+# The error Hub's program ended with in its last start. Other lines with "failed" or "error" in
+# Hub's log are not a reason to stop, so they are never shown as one.
+hub_last_error() {
+  local since
+  since="$($DOCKER inspect -f '{{.State.StartedAt}}' "$HUB_NAME" 2>/dev/null)" || return 0
+  $DOCKER logs --since "$since" "$HUB_NAME" 2>&1 \
+    | grep -E '^([A-Za-z]*Error( \[[A-Z0-9_]+\])?: |FATAL ERROR: |su-exec: |addgroup: |/[^ ]+: line [0-9]+: |exec )' | tail -n1 || true
+}
+
+# $1 = what Docker said, when it could not start Hub at all.
+hub_failed() {
+  local cause
+  cause="$(grep -v '^$' <<<"${1:-}" | grep -vE '^(Error: )?failed to start containers: ' | head -n1 || true)"
+  [ -n "$cause" ] || cause="$($DOCKER inspect -f '{{.State.Error}}' "$HUB_NAME" 2>/dev/null || true)"
+  [ -n "$cause" ] || cause="$(hub_last_error)"
+  # No cause to show: the text below would be wrong, and there is no approved one yet.
+  [ -n "$cause" ] || exit 1
+  printf "%s\n" "$cause" >&2
+  die "Hub is installed but could not start. The reason is in the line above. Fix it, then run this command again."
+}
+
+HUB_EXISTED="false"
 start_hub() {
   info "Pulling Hub image (public, no login required)"
   $DOCKER pull "$HUB_IMAGE" >/dev/null || die "Failed to pull $HUB_IMAGE"
@@ -450,7 +605,17 @@ start_hub() {
 
   if container_exists; then
     warn "Container '$HUB_NAME' already exists - not recreating."
-    container_running || { $DOCKER start "$HUB_NAME" >/dev/null && ok "Started existing '$HUB_NAME'"; }
+    HUB_EXISTED="true"
+    if ! container_running; then
+      reconnect_networks
+      # Before the start: Docker checks then that the address is still free.
+      if [ -n "$HUB_NET" ] && ! on_network "$LAN_NET"; then connect_lan >/dev/null 2>&1 || true; fi
+      local err
+      err="$($DOCKER start "$HUB_NAME" 2>&1 >/dev/null)" || hub_failed "$err"
+      ok "Started existing '$HUB_NAME'"
+    fi
+    hub_stays_up || hub_failed
+    read_hub_lan
   else
     local ssh_sudo=""
     if ssh_needs_sudo; then ssh_sudo=1; fi
@@ -484,7 +649,7 @@ start_hub() {
     MACVLAN_OK="true"
   else
     info "Attaching Hub to '$LAN_NET' at $HUB_IP"
-    if $DOCKER network connect --ip "$HUB_IP" "$LAN_NET" "$HUB_NAME" >/dev/null 2>&1; then
+    if connect_lan >/dev/null 2>&1; then
       ok "Hub attached to LAN at $HUB_IP"
       MACVLAN_OK="true"
     elif [ "$HOST_TYPE" = "qnap" ]; then
@@ -618,14 +783,16 @@ main() {
   printf "%b\n\n" "${C_B}Securius Suite installer${C_0}"
   intended_use_notice
   detect_host_type
+  require_cable
   ensure_docker
   detect_lan
   resolve_hub_ip
+  create_lan_network # first: when it cannot be made, nothing else was created
   create_suite_network
-  create_lan_network
   ensure_volumes
   start_hub
   configure_mdns_ownership
+  if [ "$HUB_EXISTED" = "true" ]; then hub_stays_up || hub_failed; fi
   start_updater
   summary
 }
