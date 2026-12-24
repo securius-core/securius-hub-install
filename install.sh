@@ -591,8 +591,7 @@ hub_failed() {
   cause="$(grep -v '^$' <<<"${1:-}" | grep -vE '^(Error: )?failed to start containers: ' | head -n1 || true)"
   [ -n "$cause" ] || cause="$($DOCKER inspect -f '{{.State.Error}}' "$HUB_NAME" 2>/dev/null || true)"
   [ -n "$cause" ] || cause="$(hub_last_error)"
-  # No cause to show: the text below would be wrong, and there is no approved one yet.
-  [ -n "$cause" ] || exit 1
+  [ -n "$cause" ] || die "Hub is installed but could not start, and it gave no reason. Run this command again. If it still does not start, contact Securius support."
   printf "%s\n" "$cause" >&2
   die "Hub is installed but could not start. The reason is in the line above. Fix it, then run this command again."
 }

@@ -14,6 +14,7 @@ LAN="$(ip route | awk -v i="$IF" '$0 ~ "dev " i && $1 ~ "/" {print $1; exit}')"
 B="${HOST%.*}"
 TMP="$(mktemp -d)"
 NOT_STARTED="Hub is installed but could not start. The reason is in the line above. Fix it, then run this command again."
+NO_REASON="Hub is installed but could not start, and it gave no reason. Run this command again. If it still does not start, contact Securius support."
 CANNOT_SHARE="Another Docker network already uses your home network, and Hub cannot share it. Hub was not installed."
 WIFI="This device is connected only over Wi-Fi. Hub needs a network cable. Connect the device to your router with a cable, then run this command again."
 FAILED=0
@@ -34,7 +35,7 @@ hub_ip() { hub "{{with index .NetworkSettings.Networks \"${1:-securius-lan}\"}}{
 all_there() { docker ps -a --format '{{.Names}} {{.State}}' | sort; docker network ls -q --no-trunc | sort; docker volume ls -q | sort; }
 macvlan() { docker network create -d macvlan -o parent="$IF" "$@" >/dev/null; }
 user_box() { docker run -d --name "$@" alpine:3 sleep 9999 >/dev/null; }
-finished() { is "exit code" "$RC" 0; says "Securius Hub is up."; is "Hub runs" "$(hub '{{.State.Running}}')" true; }
+finished() { is "exit code" "$RC" 0; silent "$NO_REASON"; says "Securius Hub is up."; is "Hub runs" "$(hub '{{.State.Running}}')" true; }
 line_above() { grep -FB1 -- "$NOT_STARTED" "$TMP/out" | head -n1; }
 
 t_fresh() { # 7: also on a network larger than /24
@@ -61,16 +62,17 @@ t_networks_gone() { # 9: "docker network prune" while Hub was stopped
 }
 t_address_taken() { # 9: Docker's own error
   run; local ip; ip="$(hub_ip)"; docker stop securius-hub >/dev/null; user_box taker --network securius-lan --ip "$ip"
-  run; [ "$RC" != 0 ] || bad "exit code 0"; says "$NOT_STARTED"; silent "Hub is up"
+  run; [ "$RC" != 0 ] || bad "exit code 0"; says "$NOT_STARTED"; silent "Hub is up"; silent "$NO_REASON"
   case "$(line_above)" in *"Address already in use"*) ;; *) bad "line above: $(line_above)" ;; esac
 }
 crashing() { docker network create securius-suite >/dev/null; docker create --restart unless-stopped --name securius-hub --network securius-suite alpine:3 sh -c "$1" >/dev/null; }
 t_crash() { # 9: Hub's own last error
   crashing 'echo "[hub] something failed, not important"; echo "Error: EACCES: permission denied, open /data/x" >&2; echo "    at Object.open (node:fs:1:1)" >&2; echo; echo "Node.js v24.0.0" >&2; exit 1'
   run; [ "$RC" != 0 ] || bad "exit code 0"; says "$NOT_STARTED"; silent "Hub is up"
+  silent "$NO_REASON"
   is "line above" "$(line_above)" "Error: EACCES: permission denied, open /data/x"
 }
-t_crash_no_cause() { crashing 'echo starting; exit 1'; run; [ "$RC" != 0 ] || bad "exit code 0"; silent "$NOT_STARTED"; silent "Hub is up"; }
+t_crash_no_cause() { crashing 'echo starting; exit 1'; run; [ "$RC" != 0 ] || bad "exit code 0"; silent "$NOT_STARTED"; silent "Hub is up"; is "last line" "$(tail -n1 "$TMP/out")" "ERROR: $NO_REASON"; }
 
 t_shared() { # 10 (a)
   macvlan --subnet "$LAN" --gateway "$GW" --aux-address shim="$B.97" mine
