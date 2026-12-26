@@ -369,29 +369,30 @@ remove_outdated_network() {
   err="$($DOCKER network rm "$LAN_NET" 2>&1 >/dev/null)" || hub_failed "$err"
 }
 
-# The Pi-hole Hub installed, when it is on no home network: an earlier run was cut off between the old
-# network and the new one, or the network was removed or made again while Pi-hole was stopped. Then Docker
+# The Pi-hole Hub installed, when a network it was on is gone: an earlier run was cut off between the old
+# network and the new one, or a network was removed or made again while Pi-hole was stopped. Then Docker
 # still names that network, but cannot start Pi-hole on it. Shield still knows its address.
 START="" # the Pi-hole that has to be started, because it was stopped for the network
 find_lost_pihole() {
-  local id net was now ip gone="" fixed=""
+  local id net was now ip gone="" fixed="" home=""
   [ "$($DOCKER inspect -f '{{index .Config.Labels "securius.managed"}}' "$PIHOLE_NAME" 2>/dev/null)" = "pihole" ] || return 0
   id="$($DOCKER inspect -f '{{.Id}}' "$PIHOLE_NAME")"
-  if grep -qF "$id" <<<"$MOVED"; then return 0; fi
   while IFS='|' read -r net was ip; do
     [ -n "$net" ] || continue
     now="$($DOCKER network inspect -f '{{.Id}}' "$net" 2>/dev/null || true)"
     if [ -n "$now" ] && { [ -z "$was" ] || [ "$was" = "$now" ]; }; then
-      if [ "$net" = "$SUITE_NET" ]; then continue; else return 0; fi
+      if [ "$net" != "$SUITE_NET" ]; then home="$net"; fi
+    else
+      gone="$gone $net"
+      if [ "$net" != "$SUITE_NET" ]; then fixed="$ip"; fi
     fi
-    gone="$gone $net"
-    if [ "$net" != "$SUITE_NET" ]; then fixed="$ip"; fi
   done < <($DOCKER inspect -f '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}}|{{$cfg.NetworkID}}|{{with $cfg.IPAMConfig}}{{.IPv4Address}}{{end}}{{"\n"}}{{end}}' "$PIHOLE_NAME")
   for net in $gone; do
     START="$id"
     $DOCKER network disconnect -f "$net" "$id" >/dev/null 2>&1 || true
     if [ "$net" = "$SUITE_NET" ]; then $DOCKER network connect "$SUITE_NET" "$id" >/dev/null 2>&1 || true; fi
   done
+  if [ -n "$home" ] || grep -qF "$id" <<<"$MOVED"; then return 0; fi
   [[ "$fixed" == *.* ]] || fixed="$($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "0.0.0.$OCTET_HIGH")" # not known: any address is a new one
   MOVED="$MOVED$id $fixed"$'\n'
 }
@@ -410,9 +411,9 @@ put_back() {
     else fixed=""; fi
     err="$($DOCKER network connect $fixed "$LAN_NET" "$id" 2>&1 >/dev/null)" || hub_failed "$err"
     state="$($DOCKER inspect -f '{{.State.Running}}|{{.State.Error}}' "$id")" # not started because of the old network
-    if [ "$id" = "$START" ]; then state="stopped"; fi
     case "$state" in "true|"* | "false|") ;; *) $DOCKER start "$id" >/dev/null 2>&1 || true ;; esac
   done <<<"$MOVED"
+  if [ -n "$START" ]; then $DOCKER start "$START" >/dev/null 2>&1 || true; fi
 }
 
 # The home network the existing Hub is on, and its address there: the one it has, or while it is

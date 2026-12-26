@@ -209,7 +209,7 @@ t_card_renamed() {
 }
 # The network is gone or was made again while Pi-hole was stopped: Docker still names it, but Pi-hole does not start on it.
 t_pihole_network_gone() {
-  local h p nets; for nets in "securius-lan" "securius-lan securius-suite"; do
+  local h p nets; for nets in "securius-lan" "securius-lan securius-suite" "securius-suite"; do
     reset; run; h="$(hub '{{.Id}}')"; docker exec securius-hub sh -c 'echo keep > /data/mine'; pihole "$B.71"; p="$(docker inspect securius-pihole -f '{{.Id}}')"
     docker stop -t1 securius-hub securius-hub-updater securius-pihole >/dev/null; docker network rm $nets >/dev/null
     run; finished; kept "$h" "$p"; is "Pi-hole's address, without $nets" "$(box_ip securius-pihole)" "$B.71"; silent "new address"
