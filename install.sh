@@ -345,6 +345,8 @@ outdated() {
     gateway="${range#*,}"; range="${range%,*}"
     [[ "$range" == *.*/* ]] || continue
     if [ "$parent" = "$IFACE" ] && [ "$gateway" != "$GATEWAY" ]; then continue; fi
+    # On QNAP only for our own network: one of the user's may lead to another router on purpose.
+    if [ "$driver" = "qnet" ] && [ "$1" = "$OUR_NET" ] && [ "$range" = "$SUBNET_CIDR" ] && [[ "$gateway" == *.* ]] && [ "$gateway" != "$GATEWAY" ]; then continue; fi
     for cidr in $(addresses_of "$parent") $HOST_IP/$PREFIX; do
       if [ "$(network_cidr "${cidr%/*}" "${range#*/}")" = "$range" ]; then return 1; fi
     done
@@ -368,15 +370,30 @@ remove_outdated_network() {
 }
 
 # The Pi-hole Hub installed, when it is on no home network: an earlier run was cut off between the old
-# network and the new one. Shield still knows its address.
+# network and the new one, or the network was removed or made again while Pi-hole was stopped. Then Docker
+# still names that network, but cannot start Pi-hole on it. Shield still knows its address.
+START="" # the Pi-hole that has to be started, because it was stopped for the network
 find_lost_pihole() {
-  local id nets
+  local id net was now ip gone="" fixed=""
   [ "$($DOCKER inspect -f '{{index .Config.Labels "securius.managed"}}' "$PIHOLE_NAME" 2>/dev/null)" = "pihole" ] || return 0
   id="$($DOCKER inspect -f '{{.Id}}' "$PIHOLE_NAME")"
   if grep -qF "$id" <<<"$MOVED"; then return 0; fi
-  nets="$($DOCKER inspect -f '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}} {{end}}' "$PIHOLE_NAME" | tr ' ' '\n' | grep -vxF "$SUITE_NET" | grep . || true)"
-  [ -z "$nets" ] || return 0
-  MOVED="$MOVED$id $($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "0.0.0.$OCTET_HIGH")"$'\n' # not known: any address is a new one
+  while IFS='|' read -r net was ip; do
+    [ -n "$net" ] || continue
+    now="$($DOCKER network inspect -f '{{.Id}}' "$net" 2>/dev/null || true)"
+    if [ -n "$now" ] && { [ -z "$was" ] || [ "$was" = "$now" ]; }; then
+      if [ "$net" = "$SUITE_NET" ]; then continue; else return 0; fi
+    fi
+    gone="$gone $net"
+    if [ "$net" != "$SUITE_NET" ]; then fixed="$ip"; fi
+  done < <($DOCKER inspect -f '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}}|{{$cfg.NetworkID}}|{{with $cfg.IPAMConfig}}{{.IPv4Address}}{{end}}{{"\n"}}{{end}}' "$PIHOLE_NAME")
+  for net in $gone; do
+    START="$id"
+    $DOCKER network disconnect -f "$net" "$id" >/dev/null 2>&1 || true
+    if [ "$net" = "$SUITE_NET" ]; then $DOCKER network connect "$SUITE_NET" "$id" >/dev/null 2>&1 || true; fi
+  done
+  [[ "$fixed" == *.* ]] || fixed="$($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "0.0.0.$OCTET_HIGH")" # not known: any address is a new one
+  MOVED="$MOVED$id $fixed"$'\n'
 }
 
 NEW_PIHOLE_IP="" # the router may have the old one as its DNS server
@@ -393,6 +410,7 @@ put_back() {
     else fixed=""; fi
     err="$($DOCKER network connect $fixed "$LAN_NET" "$id" 2>&1 >/dev/null)" || hub_failed "$err"
     state="$($DOCKER inspect -f '{{.State.Running}}|{{.State.Error}}' "$id")" # not started because of the old network
+    if [ "$id" = "$START" ]; then state="stopped"; fi
     case "$state" in "true|"* | "false|") ;; *) $DOCKER start "$id" >/dev/null 2>&1 || true ;; esac
   done <<<"$MOVED"
 }
@@ -616,6 +634,9 @@ create_lan_network() {
       "$LAN_NET" 2>&1 >/dev/null)"; then
     case "$err" in
       *"overlaps with other one"*|*"already using parent interface"*)
+        if [[ "$err" == *"already using parent interface"* ]] && container_exists && hidden_network; then
+          die "Docker on this device is too old for this repair. Update Docker to version 27 or newer, then run this command again. Your data stays."
+        fi
         die "Another Docker network already uses your home network, and Hub cannot share it. Hub was not installed." ;;
     esac
     printf "%s\n" "$err" >&2
@@ -623,6 +644,17 @@ create_lan_network() {
      The NIC may not allow macvlan (promiscuous mode), or '$IFACE' is wrong."
   fi
   ok "Created macvlan '$LAN_NET' (parent $IFACE)"
+}
+
+# Docker 26 and older keeps a record of a network that was removed while its network card had another
+# name, does not list it, and refuses a new one on that card. Docker 27 ignores the record.
+hidden_network() {
+  local major net
+  major="$($DOCKER version -f '{{.Server.Version}}' 2>/dev/null | cut -d. -f1)"
+  [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -lt 27 ] || return 1
+  for net in $($DOCKER network ls -q --filter driver=macvlan --filter driver=ipvlan); do
+    if [ "$($DOCKER network inspect -f '{{index .Options "parent"}}' "$net" 2>/dev/null)" = "$IFACE" ]; then return 1; fi
+  done
 }
 
 net_driver() { $DOCKER network inspect "$1" --format '{{.Driver}}' 2>/dev/null; }
@@ -891,8 +923,8 @@ main() {
   resolve_hub_ip
   create_lan_network # first: when it cannot be made, nothing else was created
   GIVEN="$GIVEN $HUB_IP"
-  put_back
   create_suite_network
+  put_back
   ensure_volumes
   start_hub
   configure_mdns_ownership
