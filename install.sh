@@ -376,15 +376,21 @@ find_lost_pihole() {
   if grep -qF "$id" <<<"$MOVED"; then return 0; fi
   nets="$($DOCKER inspect -f '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}} {{end}}' "$PIHOLE_NAME" | tr ' ' '\n' | grep -vxF "$SUITE_NET" | grep . || true)"
   [ -z "$nets" ] || return 0
-  MOVED="$MOVED$id $($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "${BASE3}.$OCTET_HIGH")"$'\n'
+  MOVED="$MOVED$id $($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "0.0.0.$OCTET_HIGH")"$'\n' # not known: any address is a new one
 }
 
+NEW_PIHOLE_IP="" # the router may have the old one as its DNS server
 put_back() {
-  local id fixed state err
+  local id fixed state err pihole
   find_lost_pihole
+  pihole="$($DOCKER ps -aq --no-trunc --filter "name=^/?$PIHOLE_NAME\$" --filter label=securius.managed=pihole)"
   while read -r id fixed; do
     [ -n "$id" ] || continue
-    if [ "$fixed" != "-" ]; then free_address "$(same_end "$fixed")"; fixed="--ip $FREE_IP"; else fixed=""; fi
+    if [ "$fixed" != "-" ]; then
+      free_address "$(same_end "$fixed")"
+      if [ "$id" = "$pihole" ] && [ "$fixed" != "$FREE_IP" ]; then NEW_PIHOLE_IP="$FREE_IP"; fi
+      fixed="--ip $FREE_IP"
+    else fixed=""; fi
     err="$($DOCKER network connect $fixed "$LAN_NET" "$id" 2>&1 >/dev/null)" || hub_failed "$err"
     state="$($DOCKER inspect -f '{{.State.Running}}|{{.State.Error}}' "$id")" # not started because of the old network
     case "$state" in "true|"* | "false|") ;; *) $DOCKER start "$id" >/dev/null 2>&1 || true ;; esac
@@ -415,12 +421,14 @@ resolve_hub_ip() {
     if [ -n "$HUB_NET" ] && net_exists "$HUB_NET"; then LAN_NET="$HUB_NET"; fi
     local was="$HUB_IP"
     if outdated "$LAN_NET"; then
-      # A network of the user's is not ours to change: Hub gets its own, if Docker allows one.
-      if [ "$LAN_NET" = "$OUR_NET" ]; then remove_outdated_network; fi
-      LAN_NET="$OUR_NET"
+      # A network of the user's is not ours to change.
+      [ "$LAN_NET" = "$OUR_NET" ] || die "Hub uses your own Docker network '$LAN_NET', and that network no longer matches your home network. Create it again with the new addresses, then run this command again."
+      info "Your router or network card has changed. Hub's home network is set up again. Your data stays."
+      remove_outdated_network
       HUB_IP=""
     fi
-    if [ -n "$HUB_IP" ] && ! net_exists "$LAN_NET" && ! at_home "$HUB_IP"; then HUB_IP=""; fi
+    # The network is gone, or the user made it again for the new router while Hub was stopped.
+    if [ -n "$HUB_IP" ] && ! at_home "$HUB_IP" && ! { net_exists "$LAN_NET" && container_running; }; then HUB_IP=""; fi
     if [ -n "$was" ] && [ -z "$HUB_IP" ]; then
       use_existing_network
       pick_hub_ip "$(same_end "$was")"
@@ -850,6 +858,9 @@ summary() {
   printf "  %bOpen the URL from another device on your LAN%b (a phone, laptop, or\n" "$C_Y" "$C_0"
   printf "  over VPN). The machine you ran this on cannot reach Hub's own LAN IP - that's\n"
   printf "  a normal macvlan/qnet limitation, not a failure.\n\n"
+  if [ -n "$NEW_PIHOLE_IP" ]; then
+    warn "Pi-hole's new address is $NEW_PIHOLE_IP. If your router uses Pi-hole as its DNS server, enter this address there."
+  fi
 }
 
 # Informational only. NOT a contract point and NOT a consent gate: this installer places
