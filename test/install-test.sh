@@ -3,6 +3,7 @@
 # run on: use a throwaway one (docker:dind), never a real device.
 #   THROWAWAY_ENGINE=yes bash install-test.sh ./install.sh [case...]
 # LAN and GW: the network of that engine. The device itself is at $HOST.
+# The cases of a new router need a second one on the same cable: ROUTER2=<its address>/<prefix>.
 set -uo pipefail
 [ "${THROWAWAY_ENGINE:-}" = "yes" ] || { echo "Set THROWAWAY_ENGINE=yes on a throwaway Docker engine."; exit 2; }
 
@@ -110,6 +111,81 @@ t_wifi_and_cable() { # Wi-Fi is the first route, the cable the second one
   wifi_script; mkdir -p "$TMP/net/wlan9/wireless"; rm -r "$TMP/net/$IF/wireless"
   printf '#!/bin/sh\n[ "$*" = route ] && echo "default via %s dev wlan9 metric 50"\nexec /sbin/ip "$@"\n' "$GW" > "$TMP/bin/ip"; chmod +x "$TMP/bin/ip"
   PATH="$TMP/bin:$PATH" run "$TMP/wifi.sh"; finished; is parent "$(docker network inspect securius-lan -f '{{.Options.parent}}')" "$IF"
+}
+
+# N6-1. A new router with other addresses, or the network card under another name.
+home() { ip addr flush dev "$IF"; ip addr add "$1" dev "$IF"; ip link set "$IF" up; ip route replace default via "$2" dev "$IF"; }
+new_router() { home "${ROUTER2%.*}.2/${ROUTER2#*/}" "${ROUTER2%/*}"; }
+old_router() { home "$HOST/$PREFIX" "$GW"; }
+engine_restart() { # $1: what happens while Docker is off
+  kill "$(cat /var/run/docker.pid)"; while [ -e /var/run/docker.pid ]; do sleep 0.2; done
+  "$@"; (dockerd >/tmp/dockerd.log 2>&1 &); until docker info >/dev/null 2>&1; do sleep 0.3; done
+}
+rename_card() { ip link set "$IF" down; ip link set "$IF" name "$1"; IF="$1"; ip link set "$1" up; ip addr show "$1" | grep -q 'inet ' || ip addr add "$HOST/$PREFIX" dev "$1"; ip route replace default via "$GW" dev "$1"; }
+pihole() { # as Hub makes it, with a list of the user's in its volume
+  docker run -d --name securius-pihole --label securius.managed=pihole --restart unless-stopped --network securius-lan --ip "$1" -v securius-pihole-etc:/etc/pihole alpine:3 sleep 99999 >/dev/null
+  docker network connect securius-suite securius-pihole; docker exec securius-pihole sh -c 'echo lists > /etc/pihole/mine'
+}
+box_ip() { docker inspect "$1" -f '{{with index .NetworkSettings.Networks "securius-lan"}}{{.IPAddress}}{{end}}'; }
+kept() { # the same containers, running, with their data
+  is "same Hub" "$(hub '{{.Id}}')" "$1"; is "same Pi-hole" "$(docker inspect securius-pihole -f '{{.Id}} {{.State.Running}}')" "$2 true"
+  is "Hub's data" "$(docker exec securius-hub cat /data/mine)" keep; is "Pi-hole's data" "$(docker exec securius-pihole cat /etc/pihole/mine)" lists
+}
+t_new_router() {
+  [ -n "${ROUTER2:-}" ] || { echo "     skipped, no ROUTER2"; return; }
+  local b2="${ROUTER2%.*}" h p
+  run; h="$(hub '{{.Id}}')"; docker exec securius-hub sh -c 'echo keep > /data/mine'; pihole "$B.97"; p="$(docker inspect securius-pihole -f '{{.Id}}')"
+  user_box theirs --network securius-lan --ip "$B.60"
+  for state in running stopped; do
+    if [ "$state" = stopped ]; then old_router; run; finished; is "back at the old router" "$(hub_ip) $(box_ip securius-pihole)" "$B.99 $B.97"; docker stop -t1 securius-hub >/dev/null; fi
+    new_router; run; finished; kept "$h" "$p"
+    is "$state: address" "$(hub_ip)" "$b2.99"; is "Pi-hole's address" "$(box_ip securius-pihole)" "$b2.97"; is "a device at home opens Hub" "$(docker run --rm --network securius-lan alpine:3 wget -qO- -T5 "http://$b2.99:48080/api/health" | head -c 1)" "{"; is "their container" "$(box_ip theirs)" "$b2.60"
+    is network "$(docker network inspect securius-lan -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}')" "$b2.0/24 ${ROUTER2%/*}"; says "http://$b2.99:48080"
+    local id; id="$(docker network inspect securius-lan -f '{{.Id}}')"; run; finished; is "nothing to do the second time" "$(docker network inspect securius-lan -f '{{.Id}}') $(hub_ip)" "$id $b2.99"
+  done
+  old_router
+}
+t_new_router_cut() { # cut off when the old network was already gone
+  [ -n "${ROUTER2:-}" ] || { echo "     skipped, no ROUTER2"; return; }
+  local b2="${ROUTER2%.*}" h p
+  run; h="$(hub '{{.Id}}')"; docker exec securius-hub sh -c 'echo keep > /data/mine'; pihole "$B.97"; p="$(docker inspect securius-pihole -f '{{.Id}}')"
+  new_router; docker network disconnect -f securius-lan securius-hub; docker network disconnect -f securius-lan securius-pihole; docker network rm securius-lan >/dev/null
+  run; finished; kept "$h" "$p"; is address "$(hub_ip)" "$b2.99"; case "$(box_ip securius-pihole)" in "$b2".[5-9][0-9]) ;; *) bad "Pi-hole at '$(box_ip securius-pihole)'" ;; esac
+  old_router
+}
+t_card_renamed_cut() { # cut off when the old network was already gone: Shield still knows Pi-hole's address, the router has it as DNS
+  local h p was="$IF"
+  run; h="$(hub '{{.Id}}')"; docker exec securius-hub sh -c 'echo keep > /data/mine'; pihole "$B.71"; p="$(docker inspect securius-pihole -f '{{.Id}}')"
+  docker run -d --name securius-shield -e "PIHOLE_IP=$B.71" alpine:3 sleep 9999 >/dev/null
+  engine_restart rename_card end0
+  docker network disconnect -f securius-lan securius-hub; docker network disconnect -f securius-lan securius-pihole; docker network rm securius-lan >/dev/null
+  run; finished; kept "$h" "$p"; is "Pi-hole's address" "$(box_ip securius-pihole)" "$B.71"
+  engine_restart rename_card "$was"
+}
+t_new_router_shared() { # Hub is on the user's own network, which is as old: it stays theirs, and Hub is not "up"
+  [ -n "${ROUTER2:-}" ] || { echo "     skipped, no ROUTER2"; return; }
+  macvlan --subnet "$LAN" --gateway "$GW" mine; user_box theirs --network mine --ip "$B.60"; run; finished
+  local before; before="$(docker network inspect mine -f '{{.Id}}') $(docker inspect theirs -f '{{json .NetworkSettings.Networks.mine.IPAMConfig}}')"
+  new_router; run; [ "$RC" != 0 ] || bad "exit code 0"; silent "Hub is up"
+  is "their network" "$(docker network inspect mine -f '{{.Id}}') $(docker inspect theirs -f '{{json .NetworkSettings.Networks.mine.IPAMConfig}}')" "$before"
+  old_router
+}
+t_card_renamed() {
+  local h p was="$IF"
+  run; h="$(hub '{{.Id}}')"; docker exec securius-hub sh -c 'echo keep > /data/mine'; pihole "$B.97"; p="$(docker inspect securius-pihole -f '{{.Id}}')"
+  engine_restart rename_card end0
+  run; finished; kept "$h" "$p"; is addresses "$(hub_ip) $(box_ip securius-pihole)" "$B.99 $B.97"
+  is parent "$(docker network inspect securius-lan -f '{{.Options.parent}}')" end0
+  engine_restart rename_card "$was"; run; finished; kept "$h" "$p"; is "addresses, back" "$(hub_ip) $(box_ip securius-pihole)" "$B.99 $B.97"
+}
+# N6-5. No QNAP here: a macvlan network that the script is told is a qnet one.
+t_qnap_stopped() {
+  macvlan --subnet "$LAN" --gateway "$GW" theirs; user_box off --network theirs --ip "$B.99"; docker stop -t0 off >/dev/null
+  mkdir -p "$TMP/bin"
+  printf '#!/bin/bash\nif [[ "$*" == *"--filter driver=qnet"* ]]; then a=("${@/driver=qnet/driver=macvlan}"); exec /usr/local/bin/docker "${a[@]}"; fi\n/usr/local/bin/docker "$@" | sed "s/^macvlan$/qnet/"; exit "${PIPESTATUS[0]}"\n' > "$TMP/bin/docker"; chmod +x "$TMP/bin/docker"
+  sed 's/^detect_host_type() {/&\n  HOST_TYPE=qnap; return 0/' "$SCRIPT" > "$TMP/qnap.sh"
+  PATH="$TMP/bin:$PATH" run "$TMP/qnap.sh"; finished; says "Reusing existing qnet network 'theirs'"
+  is address "$(hub_ip theirs)" "$B.98"; docker start off >/dev/null 2>&1; is "their container starts" "$(docker inspect off -f '{{.State.Running}}')" true
 }
 
 [ $# -gt 0 ] || set -- $(declare -F | awk '$3 ~ /^t_/{print substr($3, 3)}')

@@ -2,9 +2,11 @@
 
 set -euo pipefail
 
-LAN_NET="securius-lan"
+OUR_NET="securius-lan"
+LAN_NET="$OUR_NET"
 SUITE_NET="securius-suite"
 HUB_NAME="securius-hub"
+PIHOLE_NAME="securius-pihole"
 # The exact images of this release, written here by the release script.
 HUB_IMAGE="ghcr.io/securius-core/securius-hub@sha256:3bc5557bd52d26cc45c5d1140353e67a161e330bae508b2b7742f26af8d7ebc0"
 HUB_PORT="48080"
@@ -229,7 +231,7 @@ detect_lan() {
 
   SUBNET_CIDR="$(network_cidr "$HOST_IP" "$PREFIX")"
 
-  if [ "$HOST_TYPE" = "qnap" ]; then
+  if [ "$HOST_TYPE" = "qnap" ] && ! outdated "$($DOCKER network ls --filter driver=qnet --format '{{.Name}}' 2>/dev/null | head -n1)"; then
     local qsub qgw
     qsub="$(qnet_param Subnet)"
     qgw="$(qnet_param Gateway)"
@@ -279,37 +281,114 @@ is_alive() {
   awk -v ip="$1" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" { found = 1 } END { exit !found }' /proc/net/arp 2>/dev/null
 }
 
-# Addresses in $LAN_NET that are reserved or belong to a container, also to a stopped one. This
-# device cannot reach the containers on such a network, so to a ping their addresses look free.
+# Addresses that are reserved in a home network of Docker or belong to a container, also to a stopped
+# one. This device cannot reach the containers on such a network, so to a ping their addresses look free.
 network_addresses() {
-  net_exists "$LAN_NET" || return 0
-  $DOCKER network inspect "$LAN_NET" --format \
+  local ids
+  ids="$($DOCKER network ls -q --filter driver=macvlan --filter driver=qnet)"
+  [ -z "$ids" ] || $DOCKER network inspect $ids --format \
     '{{range .IPAM.Config}}{{range .AuxAddress}}{{.}} {{end}}{{end}}{{range .Containers}}{{.IPv4Address}} {{end}}' 2>/dev/null \
     | tr ' ' '\n' | sed 's#/.*##' || true
-  local ids
   ids="$($DOCKER ps -aq)"
   [ -z "$ids" ] || $DOCKER inspect $ids --format \
-    '{{with index .NetworkSettings.Networks "'"$LAN_NET"'"}}{{with .IPAMConfig}}{{.IPv4Address}}{{end}}{{end}}' 2>/dev/null || true
+    '{{range .NetworkSettings.Networks}}{{with .IPAMConfig}}{{.IPv4Address}} {{end}}{{end}}' 2>/dev/null | tr ' ' '\n' || true
 }
 
-HUB_IP=""
-pick_hub_ip() {
-  info "Selecting a free LAN IP for Hub (.$OCTET_HIGH -> .$OCTET_LOW)"
-  select_ping
+# A free address, the wanted one ($1) first. GIVEN: the ones this run has given out.
+GIVEN=""; FREE_IP=""
+free_address() {
   local octet candidate used
-  used="$(network_addresses)"
-  for (( octet=OCTET_HIGH; octet>=OCTET_LOW; octet-- )); do
-    candidate="${BASE3}.${octet}"
+  used="$(network_addresses; printf '%s\n' $GIVEN)"
+  FREE_IP=""
+  for candidate in $1 $(for (( octet=OCTET_HIGH; octet>=OCTET_LOW; octet-- )); do echo "${BASE3}.${octet}"; done); do
     [ "$candidate" = "$GATEWAY" ] && continue
     [ "$candidate" = "$HOST_IP" ] && continue
     grep -qxF "$candidate" <<<"$used" && continue
     if is_alive "$candidate"; then continue; fi
-    HUB_IP="$candidate"
-    break
+    FREE_IP="$candidate"
+    GIVEN="$GIVEN $candidate"
+    return 0
   done
-  [ -n "$HUB_IP" ] \
-    || die "No free address found in ${BASE3}.$OCTET_LOW-.$OCTET_HIGH. Free one up and re-run."
+  die "No free address found in ${BASE3}.$OCTET_LOW-.$OCTET_HIGH. Free one up and re-run."
+}
+
+HUB_IP=""
+pick_hub_ip() { # $1: the address to try first
+  info "Selecting a free LAN IP for Hub (.$OCTET_HIGH -> .$OCTET_LOW)"
+  select_ping
+  free_address "${1:-}"
+  HUB_IP="$FREE_IP"
   ok "Chose $HUB_IP for Hub"
+}
+
+at_home() { [ "$(network_cidr "$1" "${SUBNET_CIDR#*/}")" = "$SUBNET_CIDR" ]; }
+# An address of before, on the network of now: the same one, or the one with the same end.
+same_end() { if at_home "$1"; then echo "$1"; else echo "${BASE3}.${1##*.}"; fi; }
+addresses_of() { ip -4 addr show $1 2>/dev/null | awk '$1 == "inet" {print $2}'; }
+
+# Was this network made for another router or another network card? Then Docker still has it, but
+# nobody at home reaches an address on it, or its containers do not even start.
+outdated() {
+  local about driver parent ranges range gateway cidr
+  about="$($DOCKER network inspect "$1" --format \
+    '{{.Driver}}|{{index .Options "parent"}}|{{range .IPAM.Config}}{{.Subnet}},{{.Gateway}} {{end}}' 2>/dev/null)" || return 1
+  IFS='|' read -r driver parent ranges <<<"$about"
+  case "$driver" in
+    macvlan)
+      [ -n "$parent" ] || return 1
+      [ -e "$SYS_NET/$parent" ] || return 0
+      if [ "$parent" != "$IFACE" ] && [ "$(cat "$SYS_NET/$parent/operstate" 2>/dev/null)" = "down" ]; then return 0; fi ;;
+    qnet) parent="" ;; # its card has other names; any address of this device may be the one
+    *) return 1 ;;
+  esac
+  for range in $ranges; do
+    gateway="${range#*,}"; range="${range%,*}"
+    [[ "$range" == *.*/* ]] || continue
+    if [ "$parent" = "$IFACE" ] && [ "$gateway" != "$GATEWAY" ]; then continue; fi
+    for cidr in $(addresses_of "$parent") $HOST_IP/$PREFIX; do
+      if [ "$(network_cidr "${cidr%/*}" "${range#*/}")" = "$range" ]; then return 1; fi
+    done
+  done
+  return 0
+}
+
+# The containers on our network that Docker cannot start or nobody can reach, to be put on the new
+# one: "<id> <its fixed address, or ->". They and their data stay as they are.
+MOVED=""
+remove_outdated_network() {
+  local id fixed
+  while read -r id fixed; do
+    [ -n "$id" ] || continue
+    if [ "$id" != "$($DOCKER inspect -f '{{.Id}}' "$HUB_NAME")" ]; then MOVED="$MOVED$id ${fixed:--}"$'\n'; fi
+    $DOCKER network disconnect -f "$LAN_NET" "$id" >/dev/null 2>&1 || true
+  done < <($DOCKER inspect $($DOCKER ps -aq) --format \
+    '{{$id := .Id}}{{with index .NetworkSettings.Networks "'"$LAN_NET"'"}}{{$id}} {{with .IPAMConfig}}{{.IPv4Address}}{{end}}{{end}}' 2>/dev/null)
+  local err
+  err="$($DOCKER network rm "$LAN_NET" 2>&1 >/dev/null)" || hub_failed "$err"
+}
+
+# The Pi-hole Hub installed, when it is on no home network: an earlier run was cut off between the old
+# network and the new one. Shield still knows its address.
+find_lost_pihole() {
+  local id nets
+  [ "$($DOCKER inspect -f '{{index .Config.Labels "securius.managed"}}' "$PIHOLE_NAME" 2>/dev/null)" = "pihole" ] || return 0
+  id="$($DOCKER inspect -f '{{.Id}}' "$PIHOLE_NAME")"
+  if grep -qF "$id" <<<"$MOVED"; then return 0; fi
+  nets="$($DOCKER inspect -f '{{range $net, $cfg := .NetworkSettings.Networks}}{{$net}} {{end}}' "$PIHOLE_NAME" | tr ' ' '\n' | grep -vxF "$SUITE_NET" | grep . || true)"
+  [ -z "$nets" ] || return 0
+  MOVED="$MOVED$id $($DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' securius-shield 2>/dev/null | sed -n 's/^PIHOLE_IP=\([0-9.]*\)$/\1/p' | grep . || echo "${BASE3}.$OCTET_HIGH")"$'\n'
+}
+
+put_back() {
+  local id fixed state err
+  find_lost_pihole
+  while read -r id fixed; do
+    [ -n "$id" ] || continue
+    if [ "$fixed" != "-" ]; then free_address "$(same_end "$fixed")"; fixed="--ip $FREE_IP"; else fixed=""; fi
+    err="$($DOCKER network connect $fixed "$LAN_NET" "$id" 2>&1 >/dev/null)" || hub_failed "$err"
+    state="$($DOCKER inspect -f '{{.State.Running}}|{{.State.Error}}' "$id")" # not started because of the old network
+    case "$state" in "true|"* | "false|") ;; *) $DOCKER start "$id" >/dev/null 2>&1 || true ;; esac
+  done <<<"$MOVED"
 }
 
 # The home network the existing Hub is on, and its address there: the one it has, or while it is
@@ -334,6 +413,19 @@ resolve_hub_ip() {
   if container_exists; then
     read_hub_lan
     if [ -n "$HUB_NET" ] && net_exists "$HUB_NET"; then LAN_NET="$HUB_NET"; fi
+    local was="$HUB_IP"
+    if outdated "$LAN_NET"; then
+      # A network of the user's is not ours to change: Hub gets its own, if Docker allows one.
+      if [ "$LAN_NET" = "$OUR_NET" ]; then remove_outdated_network; fi
+      LAN_NET="$OUR_NET"
+      HUB_IP=""
+    fi
+    if [ -n "$HUB_IP" ] && ! net_exists "$LAN_NET" && ! at_home "$HUB_IP"; then HUB_IP=""; fi
+    if [ -n "$was" ] && [ -z "$HUB_IP" ]; then
+      use_existing_network
+      pick_hub_ip "$(same_end "$was")"
+      return
+    fi
     if [ -n "$HUB_IP" ]; then
       ok "Hub already installed - using its current LAN IP $HUB_IP (skipping IP selection)"
       use_existing_network # only when the one Hub was on is gone
@@ -787,6 +879,8 @@ main() {
   detect_lan
   resolve_hub_ip
   create_lan_network # first: when it cannot be made, nothing else was created
+  GIVEN="$GIVEN $HUB_IP"
+  put_back
   create_suite_network
   ensure_volumes
   start_hub
