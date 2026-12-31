@@ -119,6 +119,46 @@ t_wifi_and_cable() { # Wi-Fi is the first route, the cable the second one
   PATH="$TMP/bin:$PATH" run "$TMP/wifi.sh"; finished; is parent "$(docker network inspect securius-lan -f '{{.Options.parent}}')" "$IF"
 }
 
+# #105. A device that is not at home: nothing is asked on its network, nothing is made.
+NOT_HOME="This device is connected directly to the internet or runs at a hosting provider. Securius Hub works only in a home network, behind a router. Nothing was installed or changed."
+machine() { # file=words...: what the machine says about itself
+  local x; rm -rf "$TMP/dmi"; mkdir -p "$TMP/dmi"; for x in "$@"; do echo "${x#*=}" > "$TMP/dmi/${x%%=*}"; done
+  sed -e "s#/sys/class/dmi/id#$TMP/dmi#" -e "s#/sys/hypervisor/uuid#$TMP/dmi/xen#" "$SCRIPT" > "$TMP/machine.sh"
+}
+frames() { cat /sys/class/net/"$IF"/statistics/tx_packets; }
+not_home() { # $1: the script. Docker is not even called, and not one packet leaves
+  local before sent f; before="$(all_there)"; mkdir -p "$TMP/bin"
+  for f in docker ping arping curl; do printf '#!/bin/sh\necho %s >> "%s/called"\n' "$f" "$TMP" > "$TMP/bin/$f"; chmod +x "$TMP/bin/$f"; done
+  rm -f "$TMP/called"; sent="$(frames)"; PATH="$TMP/bin:$PATH" run "$1"; is "packets sent" "$(($(frames) - sent))" 0
+  [ "$RC" != 0 ] || bad "exit code 0"; says "$NOT_HOME"; silent "Checking Docker"; silent "Selecting"
+  [ ! -e "$TMP/called" ] || bad "called: $(tr '\n' ' ' < "$TMP/called")"; rm -rf "$TMP/bin"; is "nothing created" "$(all_there)" "$before"
+}
+t_public_address() {
+  local a
+  for a in 203.0.113.20/24 198.51.100.7/32 100.70.1.2/22 172.32.0.5/24 172.15.0.5/24 11.0.0.5/24; do
+    ip addr flush dev "$IF"; ip addr add "$a" dev "$IF"; ip link set "$IF" up; ip route replace default via "${a%.*}.1" dev "$IF" onlink; not_home "$SCRIPT"; [ "$BAD" = 0 ] || { echo "    address $a"; break; }
+  done
+  old_router
+}
+t_second_public_address() { ip addr add 203.0.113.20/32 dev "$IF"; not_home "$SCRIPT"; ip addr del 203.0.113.20/32 dev "$IF"; }
+t_provider() { # a private address, at a provider
+  local x
+  for x in "sys_vendor=Amazon EC2" "bios_version=4.11.amazon" "xen=ec2e1916-9099-7caf-fd21-012345abcdef" "product_name=Google Compute Engine" \
+    "chassis_asset_tag=7783-7084-3265-9085-8269-3286-77" "chassis_asset_tag=OracleCloud.com" "sys_vendor=DigitalOcean" "sys_vendor=Hetzner" "sys_vendor=Vultr" "sys_vendor=Linode"; do
+    machine "$x"; not_home "$TMP/machine.sh"; [ "$BAD" = 0 ] || { echo "    machine $x"; break; }
+  done
+}
+t_home_machines() { # up to the first question on the network: these pass
+  local x
+  for x in "sys_vendor=QEMU|product_name=Standard PC (Q35 + ICH9, 2009)" "sys_vendor=Microsoft Corporation|product_name=Virtual Machine|chassis_asset_tag=8219-4405-1186-5203-7741-9032-15" \
+    "sys_vendor=VMware, Inc.|product_name=VMware20,1|chassis_asset_tag=No Asset Tag" "sys_vendor=innotek GmbH|product_name=VirtualBox" "sys_vendor=Xen|product_name=HVM domU|bios_version=4.17|xen=0a1b2c3d-0000-0000-0000-000000000000" \
+    "sys_vendor=Google|product_name=Eve" "sys_vendor=Dell Inc.|product_name=OptiPlex 3070" "sys_vendor="; do
+    IFS='|' read -ra parts <<<"$x"; machine "${parts[@]}"
+    ( set +e; eval "$(sed -n '/^SYS_NET=/,/^require_cable() {/p' "$TMP/machine.sh" | sed '$d')"; eval "$(grep '^addresses_of()' "$TMP/machine.sh")"; die() { echo "$*"; exit 9; }; require_home ) > "$TMP/out" 2>&1; is "home machine: $x" "$?" 0
+  done
+}
+t_home_vm() { machine "sys_vendor=QEMU" "product_name=Standard PC (i440FX + PIIX, 1996)"; run "$TMP/machine.sh"; finished; is address "$(hub_ip)" "$B.99"; }
+
 # N6-1. A new router with other addresses, or the network card under another name.
 home() { ip addr flush dev "$IF"; ip addr add "$1" dev "$IF"; ip link set "$IF" up; ip route replace default via "$2" dev "$IF"; }
 new_router() { home "${ROUTER2%.*}.2/${ROUTER2#*/}" "${ROUTER2%/*}"; }

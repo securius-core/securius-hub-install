@@ -183,6 +183,51 @@ default_route() {
   echo "$first"
 }
 
+# Hub and Pi-hole take addresses of their own on the network of this device. On the network of a
+# hosting provider that can get the server banned, so there nothing is asked and nothing is taken.
+is_home_address() {
+  case "$1" in
+    10.*|192.168.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    169.254.*) return 0 ;; # the card has no address yet
+  esac
+  return 1
+}
+# The providers that name themselves in the machine's own data. Also for the servers that see only a
+# private address. A virtual machine at home has other names there (QEMU, VMware, VirtualBox, Hyper-V).
+SYS_DMI="/sys/class/dmi/id"
+SYS_XEN="/sys/hypervisor/uuid"
+at_provider() {
+  local vendor="" product="" tag="" bios="" xen=""
+  { read -r vendor < "$SYS_DMI/sys_vendor"; read -r product < "$SYS_DMI/product_name"
+    read -r tag < "$SYS_DMI/chassis_asset_tag"; read -r bios < "$SYS_DMI/bios_version"; read -r xen < "$SYS_XEN"; } 2>/dev/null || true
+  case "$vendor" in
+    "Amazon EC2"*|DigitalOcean*|Hetzner*|NWCS*|Vultr*|Linode*|Akamai*|Scaleway*|UpCloud*|"Alibaba Cloud"*|"Tencent Cloud"*) return 0 ;;
+  esac
+  case "$product" in "Google Compute Engine"*|"Alibaba Cloud"*|Exoscale*|CloudSigma*|CloudCIX*) return 0 ;; esac
+  # the first one is Azure
+  case "$tag" in 7783-7084-3265-9085-8269-3286-77*|OracleCloud.com*|OpenTelekomCloud*|HUAWEICLOUD*) return 0 ;; esac
+  case "$bios" in *amazon*) return 0 ;; esac
+  case "$xen" in ec2*) return 0 ;; esac
+  return 1
+}
+require_home() {
+  local dev address main
+  main="$(route_dev "$(default_route)")"
+  for dev in "$main" $(ls "$SYS_NET" 2>/dev/null); do
+    [ -n "$dev" ] || continue
+    # not the ones of a VPN: they are not the network this device is connected to
+    [ "$dev" = "$main" ] || [ -e "$SYS_NET/$dev/device" ] || is_cable "$dev" || continue
+    for address in $(addresses_of "$dev"); do
+      is_home_address "$address" || not_at_home
+    done
+  done
+  if at_provider; then not_at_home; fi
+}
+not_at_home() {
+  die "This device is connected directly to the internet or runs at a hosting provider. Securius Hub works only in a home network, behind a router. Nothing was installed or changed."
+}
+
 require_cable() {
   local dev
   dev="$(route_dev "$(default_route)")"
@@ -917,6 +962,7 @@ intended_use_notice() {
 main() {
   printf "%b\n\n" "${C_B}Securius Suite installer${C_0}"
   intended_use_notice
+  require_home # before anything else: nothing may be asked or taken on the network of a provider
   detect_host_type
   require_cable
   ensure_docker
