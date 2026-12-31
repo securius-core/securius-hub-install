@@ -27,8 +27,8 @@ UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater@sha256:630ffde0288852d
 LOG_LIMIT="--log-driver json-file --log-opt max-size=10m --log-opt max-file=3"
 # QNAP's inherited container DNS resolves intermittently (EAI_AGAIN). Containers that reach
 # the internet by name use explicit resolvers. Pi-hole keeps its own DNS config.
-DNS_PRIMARY="1.1.1.1"
-DNS_FALLBACK="8.8.8.8"
+DNS_PRIMARY="9.9.9.9" # Quad9
+DNS_FALLBACK="149.112.112.112"
 OCTET_HIGH=99
 OCTET_LOW=50
 
