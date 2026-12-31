@@ -8,7 +8,7 @@ SUITE_NET="securius-suite"
 HUB_NAME="securius-hub"
 PIHOLE_NAME="securius-pihole"
 # The exact images of this release, written here by the release script.
-HUB_IMAGE="ghcr.io/securius-core/securius-hub@sha256:b7d26705e277565fdee1a4868d51a6712b39a64d08771ba3f58029828806b2b8"
+HUB_IMAGE="ghcr.io/securius-core/securius-hub@sha256:952e30a01732842d57ca0760bf9250b30660f837558b15498c1dcaae0856e7ac"
 HUB_PORT="48080"
 # mDNS name Hub is reached by. Under macvlan the container must own it: Docker disables
 # host-port publishing, so the container IP is the only reachable path.
@@ -22,7 +22,7 @@ CHANNEL_VOL="securius-update-channel"
 # Marks the volumes as ours: the uninstall in Hub deletes them by it.
 DATA_LABEL="securius.data=hub"
 UPDATER_NAME="securius-hub-updater"
-UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater@sha256:630ffde0288852d7c933a297b7c7e0454cad7690bb710de14af0fbe1f2d8c00e"
+UPDATER_IMAGE="ghcr.io/securius-core/securius-hub-updater@sha256:b776473252cb9f0a3ee6cad55469254e4c88f37815f6d07356a7f36bebb2ff29"
 # Docker keeps a container's log for ever unless told otherwise.
 LOG_LIMIT="--log-driver json-file --log-opt max-size=10m --log-opt max-file=3"
 # QNAP's inherited container DNS resolves intermittently (EAI_AGAIN). Containers that reach
